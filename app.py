@@ -401,7 +401,7 @@ class MainWindow(QMainWindow):
 
         h_layout1.addWidget(QLabel("选择模型", self))
         self.models = QComboBox(self)
-        self.models.addItems(["gemini-2.0-flash-exp","gemini-1.5-flash"])
+        self.models.addItems(["gemini-2.0-flash-exp","gemini-1.5-flash", "gemini-2.5-pro-preview-05-06"])
         h_layout1.addWidget(self.models)
         
         
