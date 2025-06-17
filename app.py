@@ -115,13 +115,15 @@ class TaskThread(QThread):
 
     task_finished = Signal(str)
 
-    def __init__(self, video_path, api_key, model, parent=None):
+    def __init__(self, video_path, api_key, model, parent=None, max_retries=5, backoff_factor=2):
         super().__init__(parent)
         self.video_paths = video_path
         self.api_key = api_key.split(',')
 
         self.model = model
         self.is_running = True
+        self.max_retries = max_retries
+        self.backoff_factor = backoff_factor
 
 
         self.error_exit=""
@@ -189,35 +191,49 @@ class TaskThread(QThread):
               safety_settings=safetySettings
             )
 
+            max_retries = self.max_retries
+            backoff_factor = self.backoff_factor
+            retry_count = 0
 
-            try:
-                files=[]
-                for f in seg_group:
-                    files.append(
-                        {
-                            "mime_type": "audio/wav",
-                            "data": Path(f['file']).read_bytes()
-                        }
+            while True: # Loop indefinitely until success or retries exhausted
+                try:
+                    files=[]
+                    for f in seg_group:
+                        files.append(
+                            {
+                                "mime_type": "audio/wav",
+                                "data": Path(f['file']).read_bytes()
+                            }
 
+                        )
+                    chat_session = model.start_chat(
+                        history=[
+                            {
+                                "role": "user",
+                                "parts": files,
+                            }
+                        ]
                     )
-                chat_session = model.start_chat(
-                    history=[
-                        {
-                            "role": "user",
-                            "parts": files,
-                        }
-                    ]
-                )
-                cfg.logger.info(f'发送音频到Gemini:prompt={prompt}')
-                response = chat_session.send_message(prompt,request_options={"timeout":600})
-                cfg.logger.info(f'INFO[Gemini]{response.prompt_feedback.block_reason=},{response.candidates[0].finish_reason}')
-                if response.prompt_feedback.block_reason>0:
-                    raise Exception(self._get_error(response.prompt_feedback.block_reason, "forbid"))
-                if len(response.candidates) > 0 and response.candidates[0].finish_reason >1:
-                    raise Exception(self._get_error(response.candidates[0].finish_reason))
-            except TooManyRequests as e:                               
-                err=f'429 请求太快或超出Gemini每日限制'
-                raise Exception(err)
+                    cfg.logger.info(f'发送音频到Gemini:prompt={prompt}')
+                    response = chat_session.send_message(prompt,request_options={"timeout":600})
+                    cfg.logger.info(f'INFO[Gemini]{response.prompt_feedback.block_reason=},{response.candidates[0].finish_reason}')
+                    if response.prompt_feedback.block_reason>0:
+                        raise Exception(self._get_error(response.prompt_feedback.block_reason, "forbid"))
+                    if len(response.candidates) > 0 and response.candidates[0].finish_reason >1:
+                        raise Exception(self._get_error(response.candidates[0].finish_reason))
+                    break # Break the loop if the request was successful
+                except TooManyRequests as e:
+                    if retry_count < max_retries:
+                        retry_count += 1
+                        wait_time = backoff_factor ** retry_count
+                        self.task_finished.emit(json.dumps({'type': 'log', 'text': f"请求过于频繁，将在 {wait_time} 秒后重试 ({retry_count}/{max_retries})..."}))
+                        cfg.logger.info(f"TooManyRequests: Retrying in {wait_time}s ({retry_count}/{max_retries})")
+                        time.sleep(wait_time)
+                        # continue will go to the next iteration of the while True loop
+                    else:
+                        cfg.logger.error(f"TooManyRequests: Max retries ({max_retries}) exceeded.")
+                        err=f'429 请求太快或超出Gemini每日限制，已达到最大重试次数 ({max_retries})'
+                        raise Exception(err) from e # Raise the original error after exhausting retries
             
             except (RetryError,socket.timeout,ServerError) as e:
                 error='无法连接到Gemini,请尝试使用或更换代理'
@@ -413,6 +429,23 @@ class MainWindow(QMainWindow):
         h_proxy.addWidget(self.proxy_input)
 
         self.layout.addLayout(h_proxy)
+
+        # Retry settings layout
+        h_layout_retry = QHBoxLayout()
+        self.max_retries_label = QLabel("最大重试次数:", self)
+        self.max_retries_input = QLineEdit(self)
+        self.max_retries_input.setPlaceholderText("5")
+        self.max_retries_input.setToolTip("API请求失败时的最大重试次数")
+        h_layout_retry.addWidget(self.max_retries_label)
+        h_layout_retry.addWidget(self.max_retries_input)
+
+        self.backoff_factor_label = QLabel("退避因子:", self)
+        self.backoff_factor_input = QLineEdit(self)
+        self.backoff_factor_input.setPlaceholderText("2")
+        self.backoff_factor_input.setToolTip("每次重试等待时间的指数增加因子")
+        h_layout_retry.addWidget(self.backoff_factor_label)
+        h_layout_retry.addWidget(self.backoff_factor_input)
+        self.layout.addLayout(h_layout_retry)
     
         # 水平布局 2
         h_layout2 = QHBoxLayout()
@@ -473,6 +506,10 @@ class MainWindow(QMainWindow):
             self.api_key.setText(self.cache_cfg.get('api_key_gemini',''))
             if self.cache_cfg.get('last_opendir'):
                 cfg.last_opendir=self.cache_cfg.get('last_opendir')
+
+            # Load retry settings
+            self.max_retries_input.setText(str(self.cache_cfg.get('max_retries', 5)))
+            self.backoff_factor_input.setText(str(self.cache_cfg.get('backoff_factor', 2)))
 
             
             
@@ -535,15 +572,32 @@ class MainWindow(QMainWindow):
         self.cache_cfg['api_key_gemini']=api_key
         self.cache_cfg['models_gemini']=models
         self.cache_cfg['proxy']=proxy
+
+        # Get and store retry settings
+        try:
+            max_retries_val = int(self.max_retries_input.text())
+            if max_retries_val < 0: # Ensure non-negative
+                max_retries_val = 5
+        except ValueError:
+            max_retries_val = 5 # Default value if input is invalid
+
+        try:
+            backoff_factor_val = int(self.backoff_factor_input.text())
+            if backoff_factor_val < 1: # Ensure factor is at least 1
+                backoff_factor_val = 2
+        except ValueError:
+            backoff_factor_val = 2 # Default value if input is invalid
+
+        self.cache_cfg['max_retries'] = max_retries_val
+        self.cache_cfg['backoff_factor'] = backoff_factor_val
+
         if proxy:
             os.environ['https_proxy']=proxy
             os.environ['http_proxy']=proxy
-
-        
         
         Path(cfg.ROOT_DIR+"/static/cfg.json").write_text(json.dumps(self.cache_cfg),encoding='utf-8')
         
-        self.task_thread = TaskThread(self.video_paths, api_key,models,self)
+        self.task_thread = TaskThread(self.video_paths, api_key,models, self, max_retries=max_retries_val, backoff_factor=backoff_factor_val)
         self.task_thread.task_finished.connect(self.handle_task_result)
         self.task_thread.start()
         self.logs.clear()        
